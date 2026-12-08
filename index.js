@@ -12,6 +12,7 @@ const LANGUAGE_PATTERN = /^(?:auto|[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*)$/;
 const PROVIDERS = ['custom-llm', 'bing', 'google'];
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_CACHE_ENTRIES = 1000;
+const TAKEOVER_RESTART_STATUS = { officialBundleStatusUnknown: true, takeoverNeedsRestart: true };
 
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile(),
@@ -28,6 +29,7 @@ export const Config = z.object({
 });
 
 function sendJson(res, statusCode, payload, { head = false } = {}) {
+  if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
@@ -165,25 +167,13 @@ async function translateWithLlm(ctx, params, signal) {
 
   const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
 
-  let supportsOff = false;
-  try {
-    const info = await llm.resolveModelInfo(llmProvider, llmModel, combined);
-    const efforts = info?.reasoningEfforts || info?.model?.reasoningEfforts;
-    if (Array.isArray(efforts) && efforts.includes('off')) {
-      supportsOff = true;
-    }
-  } catch {
-    // Some dynamic adapters resolve lazily in prepareCall; continue without reasoningEffort override.
-  }
-
-  const callConfig = {
-    provider: llmProvider,
-    model: llmModel,
-    maxTokens: maxOutputTokens,
-    ...(supportsOff ? { reasoningEffort: ReasoningEffortId('off') } : {}),
-  };
-
-  const prepared = await llm.prepareCall(callConfig, combined);
+  const prepared = await llm.prepareCall(
+    { provider: llmProvider, model: llmModel, maxTokens: maxOutputTokens },
+    combined,
+    (controls, model) => model.reasoning?.efforts.some((effort) => effort.id === 'off')
+      ? { ...controls, reasoningEffort: ReasoningEffortId('off') }
+      : { ...controls },
+  );
   combined.throwIfAborted();
 
   let system;
@@ -209,35 +199,53 @@ async function translateWithLlm(ctx, params, signal) {
     signal: combined,
   };
 
-  const parts = [];
+  const blocks = new Map();
   let bytes = 0;
   let terminalReason;
+
+  function collect(index, text, replace) {
+    if (typeof text !== 'string') return;
+    let block = blocks.get(index);
+    if (!block) {
+      block = { parts: [], bytes: 0 };
+      blocks.set(index, block);
+    }
+    if (replace) {
+      bytes -= block.bytes;
+      block.parts = [];
+      block.bytes = 0;
+    }
+    const size = Buffer.byteLength(text, 'utf8');
+    bytes += size;
+    if (bytes > MAX_RESPONSE_BYTES) throw new Error('LLM translation exceeded maximum response size');
+    block.bytes += size;
+    block.parts.push(text);
+  }
 
   for await (const chunk of prepared.stream(options)) {
     combined.throwIfAborted();
     if (!chunk || typeof chunk !== 'object') continue;
     if (chunk.type === 'text-delta') {
-      const piece = typeof chunk.delta === 'string' ? chunk.delta : typeof chunk.text === 'string' ? chunk.text : '';
-      if (piece) {
-        bytes += Buffer.byteLength(piece, 'utf8');
-        if (bytes > MAX_RESPONSE_BYTES) {
-          throw new Error('LLM translation exceeded maximum response size');
-        }
-        parts.push(piece);
-      }
-    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && parts.length === 0 && typeof chunk.block.text === 'string') {
-      parts.push(chunk.block.text);
+      collect(chunk.index, chunk.text ?? chunk.delta, false);
+    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text') {
+      collect(chunk.index, chunk.block.text, true);
     } else if (chunk.type === 'finish') {
       terminalReason = chunk.reason;
     }
   }
 
   combined.throwIfAborted();
-  if (terminalReason?.kind === 'error') {
-    const errMsg = terminalReason.error?.message || terminalReason.message || 'LLM translation request failed';
-    throw new Error(String(errMsg));
+  if (terminalReason?.kind === 'max-tokens') {
+    throw new Error('Translation was truncated by the model output limit');
   }
-  const output = parts.join('').trim();
+  if (terminalReason?.kind !== 'stop') {
+    throw new Error(terminalReason?.failure?.message || 'LLM translation did not finish normally');
+  }
+  const output = [...blocks.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, block]) => block.parts.join(''))
+    .join('')
+    .trim();
   if (!output) {
     throw new Error('LLM returned empty translation');
   }
@@ -279,47 +287,35 @@ async function listLlmProviders(ctx) {
     .map((r) => r.value);
 }
 
-async function getOfficialCotBundleEnabled(ctx) {
+async function readOfficialStatus(ctx) {
   const pm = ctx.get('pluginManager');
-  if (!pm || typeof pm.listBundles !== 'function') return false;
   try {
-    const bundles = await pm.listBundles();
-    const target = Array.isArray(bundles)
-      ? bundles.find((b) => b && b.name === OFFICIAL_COT_BUNDLE)
-      : undefined;
-    return Boolean(target?.enabled);
+    const bundles = await pm?.listBundles?.();
+    if (!Array.isArray(bundles)) return { officialBundleStatusUnknown: true };
+    return { officialBundleEnabled: bundles.some((b) => b?.name === OFFICIAL_COT_BUNDLE && b.enabled) };
   } catch {
-    return false;
+    return { officialBundleStatusUnknown: true };
   }
 }
 
-async function disableOfficialCotBundle(ctx) {
-  const pm = ctx.get('pluginManager');
-  if (!pm || typeof pm.listBundles !== 'function' || typeof pm.setBundleEnabled !== 'function') {
-    return { disabled: false, officialBundleEnabled: false };
-  }
+async function disableOfficialCotBundle(ctx, markRestartRequired) {
+  const status = await readOfficialStatus(ctx);
+  if (!status.officialBundleEnabled) return status;
   try {
-    const bundles = await pm.listBundles();
-    const target = Array.isArray(bundles)
-      ? bundles.find((b) => b && b.name === OFFICIAL_COT_BUNDLE)
-      : undefined;
-    if (!target || !target.enabled) {
-      return { disabled: false, officialBundleEnabled: false };
+    const result = await ctx.get('pluginManager').setBundleEnabled(OFFICIAL_COT_BUNDLE, false);
+    if (result?.application === 'restart-required') {
+      markRestartRequired();
+      return TAKEOVER_RESTART_STATUS;
     }
-    const result = await pm.setBundleEnabled(OFFICIAL_COT_BUNDLE, false);
-    const stillEnabled = await getOfficialCotBundleEnabled(ctx);
-    return {
-      disabled: !stillEnabled && result?.application !== 'failed',
-      officialBundleEnabled: stillEnabled,
-    };
+    if (result?.application !== 'applied') {
+      const after = await readOfficialStatus(ctx);
+      return after.officialBundleEnabled ? after : { officialBundleStatusUnknown: true };
+    }
+    const after = await readOfficialStatus(ctx);
+    return { ...after, officialBundleDisabled: after.officialBundleEnabled === false };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    ctx.logger?.warn?.(`dsh-cot-translation-custom: failed to disable official cot translation bundle: ${message}`);
-    return {
-      disabled: false,
-      officialBundleEnabled: await getOfficialCotBundleEnabled(ctx),
-      error: message,
-    };
+    ctx.logger?.warn?.(`dsh-cot-translation-custom: failed to disable official cot translation bundle: ${error instanceof Error ? error.message : String(error)}`);
+    return readOfficialStatus(ctx);
   }
 }
 
@@ -327,6 +323,11 @@ export function apply(ctx, config) {
   const lifetime = new AbortController();
   const cache = new Map();
   const inflight = new Map();
+  let takeoverNeedsRestart = false;
+
+  function getOfficialStatus() {
+    return takeoverNeedsRestart ? TAKEOVER_RESTART_STATUS : readOfficialStatus(ctx);
+  }
 
   ctx.effect(() => () => {
     lifetime.abort(new Error('dsh-cot-translation-custom disposed'));
@@ -350,10 +351,6 @@ export function apply(ctx, config) {
     };
   }
 
-  if (config.enabled.get()) {
-    void disableOfficialCotBundle(ctx);
-  }
-
   function cacheGet(key) {
     if (!cache.has(key)) return undefined;
     const val = cache.get(key);
@@ -368,6 +365,23 @@ export function apply(ctx, config) {
     if (cache.size > MAX_CACHE_ENTRIES) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
+    }
+  }
+
+  async function waitForTranslation(job, signal) {
+    signal.throwIfAborted();
+    job.waiters += 1;
+    let onAbort;
+    try {
+      return await new Promise((resolve, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        job.promise.then(resolve, reject);
+      });
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      job.waiters -= 1;
+      if (job.waiters === 0 && !job.settled) job.controller.abort();
     }
   }
 
@@ -389,25 +403,15 @@ export function apply(ctx, config) {
 
     const cacheKey = JSON.stringify([
       cfg.provider,
-      cfg.provider === 'custom-llm' ? cfg.llmProvider : '',
-      cfg.provider === 'custom-llm' ? cfg.llmModel : '',
-      cfg.provider === 'custom-llm' ? cfg.customPrompt : '',
+      cfg.provider === 'custom-llm'
+        ? [cfg.llmProvider, cfg.llmModel, cfg.customPrompt, cfg.maxOutputTokens]
+        : cfg.provider === 'bing' ? cfg.bingEndpoint : cfg.googleEndpoint,
+      cfg.timeoutMs,
       resolvedLang,
       text,
     ]);
 
-    if (!overrideCfg) {
-      const hit = cacheGet(cacheKey);
-      if (hit !== undefined) return { text: hit, cached: true };
-      const existing = inflight.get(cacheKey);
-      if (existing) {
-        const result = await existing;
-        return { text: result, cached: false };
-      }
-    }
-
-    const signal = AbortSignal.any([lifetime.signal, reqSignal]);
-    const work = (async () => {
+    async function translate(signal) {
       if (cfg.provider === 'custom-llm') {
         return await translateWithLlm(
           ctx,
@@ -430,22 +434,33 @@ export function apply(ctx, config) {
         return await translateAnonymous('google', text, resolvedLang, cfg.googleEndpoint, cfg.timeoutMs, signal);
       }
       throw new Error(`Unsupported provider: ${cfg.provider}`);
-    })();
+    }
 
-    if (!overrideCfg) {
-      inflight.set(cacheKey, work);
+    const callerSignal = AbortSignal.any([lifetime.signal, reqSignal]);
+    callerSignal.throwIfAborted();
+    if (overrideCfg) return { text: await translate(callerSignal), cached: false };
+
+    const hit = cacheGet(cacheKey);
+    if (hit !== undefined) return { text: hit, cached: true };
+    let job = inflight.get(cacheKey);
+    if (!job || job.controller.signal.aborted) {
+      const controller = new AbortController();
+      const signal = AbortSignal.any([lifetime.signal, controller.signal]);
+      const next = { controller, waiters: 0, settled: false, promise: undefined };
+      next.promise = translate(signal)
+        .then((translated) => {
+          signal.throwIfAborted();
+          cacheSet(cacheKey, translated);
+          return translated;
+        })
+        .finally(() => {
+          next.settled = true;
+          if (inflight.get(cacheKey) === next) inflight.delete(cacheKey);
+        });
+      inflight.set(cacheKey, next);
+      job = next;
     }
-    try {
-      const translated = await work;
-      if (!overrideCfg) {
-        cacheSet(cacheKey, translated);
-      }
-      return { text: translated, cached: false };
-    } finally {
-      if (!overrideCfg && inflight.get(cacheKey) === work) {
-        inflight.delete(cacheKey);
-      }
-    }
+    return { text: await waitForTranslation(job, callerSignal), cached: false };
   }
 
   ctx.inject(['webServer'], (child) => {
@@ -469,7 +484,7 @@ export function apply(ctx, config) {
             try {
               await handler(req, res, reqAbort.signal);
             } catch (error) {
-              if (res.writableEnded) return;
+              if (reqAbort.signal.aborted || res.destroyed || res.writableEnded) return;
               const message = error instanceof Error ? error.message : String(error);
               const code = message === 'LLM_NOT_CONFIGURED' ? 'LLM_NOT_CONFIGURED' : 'TRANSLATION_ERROR';
               ctx.logger?.warn?.(`dsh-cot-translation-custom ${subPath}: ${message}`);
@@ -486,9 +501,9 @@ export function apply(ctx, config) {
           '/state',
           async (req, res) => {
             const cfg = readConfig();
-            const [llmProviders, officialBundleEnabled] = await Promise.all([
+            const [llmProviders, officialStatus] = await Promise.all([
               listLlmProviders(ctx),
-              getOfficialCotBundleEnabled(ctx),
+              getOfficialStatus(),
             ]);
             sendJson(
               res,
@@ -503,7 +518,7 @@ export function apply(ctx, config) {
                   targetLanguage: cfg.targetLanguage,
                   customPrompt: cfg.customPrompt,
                 },
-                officialBundleEnabled,
+                ...officialStatus,
                 maxTextChars: cfg.maxTextChars,
                 llmProviders,
               },
@@ -557,17 +572,18 @@ export function apply(ctx, config) {
             patch.customPrompt = String(body.customPrompt);
           }
 
+          const candidate = { ...readConfig(), ...patch };
+          if (patch.enabled === true && candidate.provider === 'custom-llm'
+            && (!candidate.llmProvider.trim() || !candidate.llmModel.trim())) {
+            sendJson(res, 400, { ok: false, errorCode: 'LLM_NOT_CONFIGURED', error: 'Choose a translation provider and model before enabling' });
+            return;
+          }
           await editor.edit(entry, (current) => ({ ...current, ...patch }));
           const next = readConfig();
-          let officialBundleDisabled = false;
-          let officialBundleEnabled = false;
-          if (next.enabled) {
-            const offRes = await disableOfficialCotBundle(ctx);
-            officialBundleDisabled = offRes.disabled;
-            officialBundleEnabled = offRes.officialBundleEnabled;
-          } else {
-            officialBundleEnabled = await getOfficialCotBundleEnabled(ctx);
-          }
+          const officialStatus = !takeoverNeedsRestart && patch.enabled === true && next.enabled
+            && (next.provider !== 'custom-llm' || (next.llmProvider.trim() && next.llmModel.trim()))
+            ? await disableOfficialCotBundle(ctx, () => { takeoverNeedsRestart = true; })
+            : await getOfficialStatus();
           sendJson(res, 200, {
             ok: true,
             config: {
@@ -578,8 +594,7 @@ export function apply(ctx, config) {
               targetLanguage: next.targetLanguage,
               customPrompt: next.customPrompt,
             },
-            officialBundleDisabled,
-            officialBundleEnabled,
+            ...officialStatus,
           });
         }),
       );

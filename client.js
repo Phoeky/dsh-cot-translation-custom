@@ -55,10 +55,6 @@ window.__ModuleLoader__.load({
       @keyframes cotc-spin {
         to { transform: rotate(360deg); }
       }
-      .cotc-status-hint {
-        font-size: 12px;
-        color: var(--dsw-alias-label-secondary);
-      }
       .cotc-status-error {
         font-size: 12px;
         color: var(--dsw-alias-state-error-primary);
@@ -268,11 +264,16 @@ window.__ModuleLoader__.load({
         pageTitle: '思考过程翻译（自定义 LLM）',
         pageSubtitle: '使用 DeepSeek Harness 已配置的任意 LLM 模型，或 Bing / Google，按段落自动翻译展开的思考过程。',
         enableTitle: '启用思考过程翻译',
-        enableDesc: '开启后自动接管展开的思考过程，并自动关闭官方插件「思考过程机器翻译」避免冲突；关闭后立即恢复原生思考过程展示。',
+        enableDesc: '默认开启。保存翻译来源后即可使用。如有官方翻译冲突，可重试接管。',
         enabledNow: '已开启思考过程翻译',
-        enabledAutoDisabledOfficial: '已开启思考过程翻译，并已自动关闭官方插件「思考过程机器翻译」',
-        disabledNow: '已关闭思考过程翻译，已恢复原生思考过程展示',
-        officialStillOn: '提示：当前官方插件「思考过程机器翻译」处于开启状态；开启本功能时将自动将其关闭。',
+        enabledAutoDisabledOfficial: '已开启思考过程翻译，并已关闭官方插件「思考过程机器翻译」',
+        disabledNow: '已关闭自定义思考过程翻译',
+        officialStillOn: '官方插件「思考过程机器翻译」正在运行。',
+        officialConflict: '官方插件「思考过程机器翻译」仍处于开启状态，自定义翻译尚未接管。',
+        officialStatusUnknown: '无法确认官方插件的状态，自定义翻译尚未接管。',
+        restartForTakeover: '请重启 DeepSeek Harness，让官方插件停用后再使用自定义翻译。',
+        retryTakeover: '重试接管',
+        saveSourceFirst: '请先选择并保存翻译来源。使用自定义 LLM 时还需选择供应商和模型。',
         original: '查看原文',
         translation: '查看译文',
         translating: '翻译中…',
@@ -302,13 +303,13 @@ window.__ModuleLoader__.load({
         customPromptPlaceholder: '留空使用默认提示词；可用 {{targetLanguage}} 表示目标语言',
         save: '保存配置',
         saving: '保存中…',
-        saved: '配置已保存并立即生效',
-        savedAutoDisabledOfficial: '配置已保存并立即生效，同时已自动关闭官方插件「思考过程机器翻译」',
+        saved: '配置已保存',
         test: '测试翻译',
         testing: '测试中…',
         testSuccess: '测试成功',
         loading: '正在加载插件配置与模型列表…',
-        privacyHint: '展开思考过程时，思考文本会按段落发送至所选的翻译来源进行翻译；原始思考记录不会被修改。',
+        loadFailed: '无法加载翻译配置。',
+        privacyHint: '展开思考过程时，会向所选翻译来源发送正文。顶层围栏代码块留在本地，原始思考记录会保留。',
         noProviders: '未检测到可用的 DSH LLM 供应商，请先在「设置 → 模型」中配置至少一个模型。',
       },
       en: {
@@ -316,11 +317,16 @@ window.__ModuleLoader__.load({
         pageTitle: 'Reasoning translation (Custom LLM)',
         pageSubtitle: 'Translate expanded reasoning paragraphs using any LLM configured in DeepSeek Harness, or Bing / Google.',
         enableTitle: 'Enable reasoning translation',
-        enableDesc: 'When enabled, takes over expanded reasoning translation and automatically disables the official "Machine translation for thinking" plugin to avoid conflicts.',
+        enableDesc: 'On by default. Save your translation source to get started. If the official plugin conflicts, you can retry takeover here.',
         enabledNow: 'Reasoning translation enabled',
         enabledAutoDisabledOfficial: 'Reasoning translation enabled and official "Machine translation for thinking" plugin disabled',
-        disabledNow: 'Reasoning translation disabled; restored native reasoning view',
-        officialStillOn: 'Note: the official "Machine translation for thinking" plugin is currently enabled and will be disabled automatically when you turn this on.',
+        disabledNow: 'Custom reasoning translation disabled',
+        officialStillOn: 'The official "Machine translation for thinking" plugin is active.',
+        officialConflict: 'The official "Machine translation for thinking" plugin is still enabled. Custom translation has not taken over.',
+        officialStatusUnknown: 'The official plugin status could not be verified. Custom translation has not taken over.',
+        restartForTakeover: 'Restart DeepSeek Harness to finish disabling the official plugin and use custom translation.',
+        retryTakeover: 'Retry takeover',
+        saveSourceFirst: 'Select and save a translation source first. For a custom LLM, select a provider and model.',
         original: 'Show original',
         translation: 'Show translation',
         translating: 'Translating...',
@@ -350,13 +356,13 @@ window.__ModuleLoader__.load({
         customPromptPlaceholder: 'Leave blank for default; use {{targetLanguage}} for target language',
         save: 'Save settings',
         saving: 'Saving...',
-        saved: 'Settings saved and applied',
-        savedAutoDisabledOfficial: 'Settings saved and official "Machine translation for thinking" plugin disabled',
+        saved: 'Settings saved',
         test: 'Test translation',
         testing: 'Testing...',
         testSuccess: 'Test succeeded',
         loading: 'Loading settings and configured models...',
-        privacyHint: 'Expanded reasoning paragraphs are sent to the selected translation source. Original session text is preserved.',
+        loadFailed: 'Could not load translation settings.',
+        privacyHint: 'Expanded reasoning prose is sent to the selected translation source. Top-level fenced code blocks stay local. Original session text is preserved.',
         noProviders: 'No DSH LLM providers detected. Configure a model in Settings -> Models first.',
       },
     };
@@ -379,30 +385,79 @@ window.__ModuleLoader__.load({
 
     function reasoningFragments(text, running, maxTextChars) {
       const result = [];
-      const separator = /\r?\n(?:[\t ]*\r?\n)+/g;
-      let start = 0;
-      while (true) {
-        const match = separator.exec(text);
-        let remaining = text.slice(start, match ? match.index : text.length);
-        while (remaining.length > maxTextChars) {
-          let cut = maxTextChars;
-          if (/[\uD800-\uDBFF]/.test(remaining.charAt(cut - 1))) cut -= 1;
-          const whitespace = remaining.slice(0, cut).search(/\s+\S*$/);
-          if (whitespace > 0) cut = whitespace;
-          const source = remaining.slice(0, cut);
-          remaining = remaining.slice(cut);
-          const suffix = (remaining.match(/^\s+/) || [''])[0];
-          remaining = remaining.slice(suffix.length);
-          result.push({ text: source, suffix, complete: true });
-        }
-        result.push({
-          text: remaining,
-          suffix: match ? match[0] : '',
-          complete: match !== null || !running,
-        });
-        if (match === null) return result;
-        start = match.index + match[0].length;
+      const lineBreak = /\r\n|\r|\n/g;
+      const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/s;
+
+      function appendVerbatim(value) {
+        if (value) result.push({ text: value, translate: false });
       }
+
+      function appendProse(value, complete) {
+        // Keep the separators and edge whitespace outside the translation request.
+        // Some providers strip them from their response.
+        const paragraphs = value.split(/((?:\r\n|\r(?!\n)|\n)(?:[\t ]*(?:\r\n|\r(?!\n)|\n))+)/);
+        for (let i = 0; i < paragraphs.length; i += 2) {
+          const paragraph = paragraphs[i];
+          const leading = paragraph.match(/^\s*/)[0];
+          appendVerbatim(leading);
+          let remaining = paragraph.slice(leading.length);
+          while (remaining.length > maxTextChars) {
+            let cut = maxTextChars;
+            if (/[\uD800-\uDBFF]/.test(remaining.charAt(cut - 1))) cut -= 1;
+            const whitespace = remaining.slice(0, cut).search(/\s+\S*$/);
+            if (whitespace > 0) cut = whitespace;
+            result.push({ text: remaining.slice(0, cut), translate: true });
+            remaining = remaining.slice(cut);
+            const spacing = remaining.match(/^\s*/)[0];
+            appendVerbatim(spacing);
+            remaining = remaining.slice(spacing.length);
+          }
+          const body = remaining.trimEnd();
+          if (body) result.push({ text: body, translate: complete || i + 1 < paragraphs.length });
+          appendVerbatim(remaining.slice(body.length));
+          appendVerbatim(paragraphs[i + 1]);
+        }
+      }
+
+      let proseStart = 0;
+      let lineStart = 0;
+      let fenceStart = 0;
+      let fence = '';
+      while (lineStart < text.length) {
+        const breakMatch = lineBreak.exec(text);
+        const lineEnd = breakMatch ? breakMatch.index : text.length;
+        const nextLine = breakMatch ? lineBreak.lastIndex : text.length;
+        const match = fenceLine.exec(text.slice(lineStart, lineEnd));
+        if (match) {
+          const [, marker, info] = match;
+          if (fence) {
+            if (marker[0] === fence[0] && marker.length >= fence.length && /^[\t ]*$/.test(info)) {
+              appendVerbatim(text.slice(fenceStart, nextLine));
+              proseStart = nextLine;
+              fence = '';
+            }
+          } else if (marker[0] === '~' || !info.includes('`')) {
+            appendProse(text.slice(proseStart, lineStart), true);
+            fenceStart = lineStart;
+            fence = marker;
+          }
+        }
+        lineStart = nextLine;
+      }
+      if (fence) appendVerbatim(text.slice(fenceStart));
+      else appendProse(text.slice(proseStart), !running);
+      return result;
+    }
+
+    function translationSourceReady(config) {
+      return config.provider === 'bing' || config.provider === 'google' || (
+        config.provider === 'custom-llm' && Boolean(config.llmProvider?.trim() && config.llmModel?.trim())
+      );
+    }
+
+    function shouldMountReasoning({ loaded, config, officialBundleEnabled, officialBundleStatusUnknown }) {
+      return loaded && config.enabled === true && translationSourceReady(config) &&
+        !officialBundleEnabled && !officialBundleStatusUnknown;
     }
 
     async function apiRequest(subPath, options = {}) {
@@ -453,7 +508,7 @@ window.__ModuleLoader__.load({
         const stateStore = createStore({
           loaded: false,
           config: {
-            enabled: true,
+            enabled: false,
             provider: 'custom-llm',
             llmProvider: '',
             llmModel: '',
@@ -461,6 +516,8 @@ window.__ModuleLoader__.load({
             customPrompt: '',
           },
           officialBundleEnabled: false,
+          officialBundleStatusUnknown: false,
+          takeoverNeedsRestart: false,
           maxTextChars: 4000,
           llmProviders: [],
         });
@@ -473,7 +530,7 @@ window.__ModuleLoader__.load({
               stateStore.set({
                 loaded: true,
                 config: {
-                  enabled: data.config?.enabled !== false,
+                  enabled: data.config?.enabled === true,
                   provider: data.config?.provider || 'custom-llm',
                   llmProvider: data.config?.llmProvider || '',
                   llmModel: data.config?.llmModel || '',
@@ -481,6 +538,8 @@ window.__ModuleLoader__.load({
                   customPrompt: data.config?.customPrompt || '',
                 },
                 officialBundleEnabled: Boolean(data.officialBundleEnabled),
+                officialBundleStatusUnknown: Boolean(data.officialBundleStatusUnknown),
+                takeoverNeedsRestart: Boolean(data.takeoverNeedsRestart),
                 maxTextChars: data.maxTextChars || 4000,
                 llmProviders: Array.isArray(data.llmProviders) ? data.llmProviders : [],
               });
@@ -523,11 +582,10 @@ window.__ModuleLoader__.load({
           const locale = useActiveLocale();
           const t = useMemo(() => getStrings(locale), [locale]);
           const cfg = hostState.config;
-          const isEnabled = cfg.enabled !== false;
-          const maxTextChars = hostState.maxTextChars || 4000;
+          const active = shouldMountReasoning(hostState);
+          const maxTextChars = hostState.maxTextChars;
           const targetLanguage = cfg.targetLanguage === 'auto' ? locale : cfg.targetLanguage;
-          const configKey = `${isEnabled}|${cfg.provider}|${cfg.llmProvider}|${cfg.llmModel}|${targetLanguage}|${cfg.customPrompt}`;
-          const needsLlmConfig = cfg.provider === 'custom-llm' && (!cfg.llmProvider || !cfg.llmModel);
+          const configKey = JSON.stringify([active, cfg.provider, cfg.llmProvider, cfg.llmModel, targetLanguage, cfg.customPrompt]);
 
           const [showOriginal, setShowOriginal] = useState(false);
           const [viewState, setViewState] = useState({
@@ -537,83 +595,77 @@ window.__ModuleLoader__.load({
             errorMessage: '',
           });
 
-          const controllerRef = useRef(null);
-          const cacheRef = useRef(new Map());
-          const fragmentsRef = useRef([]);
-          const runningQueueRef = useRef(false);
-          const failedRef = useRef(false);
+          const queueRef = useRef(null);
 
-          const emit = useCallback((pending, failed, errorMessage = '') => {
-            const assembled = fragmentsRef.current
-              .map((frag) => {
-                const body = frag.complete ? (cacheRef.current.get(frag.text) ?? frag.text) : frag.text;
-                return body + frag.suffix;
-              })
+          const emit = useCallback((queue) => {
+            if (queueRef.current !== queue) return;
+            const assembled = queue.fragments
+              .map((frag) => frag.translate ? (queue.cache.get(frag.text) ?? frag.text) : frag.text)
               .join('');
-            setViewState({ text: assembled, pending, failed, errorMessage });
+            setViewState({
+              text: assembled,
+              pending: queue.pending,
+              failed: Boolean(queue.errorMessage),
+              errorMessage: queue.errorMessage,
+            });
           }, []);
 
-          const drainQueue = useCallback(async () => {
-            const ctrl = controllerRef.current;
-            if (!ctrl || ctrl.signal.aborted || runningQueueRef.current || failedRef.current || !isEnabled || needsLlmConfig || !hostState.loaded) {
-              return;
-            }
-            const nextFrag = () =>
-              fragmentsRef.current.find(
-                (f) => f.complete && f.text.trim() !== '' && !cacheRef.current.has(f.text),
-              );
+          const drainQueue = useCallback(async (queue) => {
+            if (!active || queueRef.current !== queue || queue.pending || queue.errorMessage) return;
+            const nextFrag = () => queue.fragments.find((frag) => frag.translate && !queue.cache.has(frag.text));
             let next = nextFrag();
             if (!next) return;
-            runningQueueRef.current = true;
-            emit(true, false, '');
+            queue.pending = true;
+            emit(queue);
             try {
               while (next) {
                 const res = await apiRequest('/translate', {
                   method: 'POST',
                   body: { text: next.text, targetLanguage },
-                  signal: ctrl.signal,
+                  signal: queue.controller.signal,
                 });
-                if (ctrl.signal.aborted) return;
-                cacheRef.current.set(next.text, res.text);
-                emit(true, false, '');
+                if (queueRef.current !== queue) return;
+                if (typeof res.text !== 'string' || !res.text.trim()) throw new Error(t.failed);
+                queue.cache.set(next.text, res.text);
+                emit(queue);
                 next = nextFrag();
               }
             } catch (err) {
-              if (!ctrl.signal.aborted) {
-                failedRef.current = true;
-                emit(false, true, err?.message || t.failed);
-                return;
-              }
+              queue.errorMessage = err?.message || t.failed;
             } finally {
-              runningQueueRef.current = false;
-              if (!ctrl.signal.aborted && !failedRef.current) {
-                emit(false, false, '');
-              }
+              queue.pending = false;
+              emit(queue);
             }
-          }, [emit, hostState.loaded, isEnabled, needsLlmConfig, t.failed, targetLanguage]);
+          }, [active, emit, t.failed, targetLanguage]);
 
           useEffect(() => {
-            const ctrl = new AbortController();
-            controllerRef.current = ctrl;
-            cacheRef.current = new Map();
-            failedRef.current = false;
-            runningQueueRef.current = false;
+            const queue = {
+              controller: new AbortController(),
+              cache: new Map(),
+              fragments: [],
+              pending: false,
+              errorMessage: '',
+            };
+            queueRef.current = queue;
             return () => {
-              ctrl.abort();
-              controllerRef.current = null;
+              if (queueRef.current === queue) queueRef.current = null;
+              queue.controller.abort();
             };
           }, [configKey, maxTextChars]);
 
           useEffect(() => {
-            fragmentsRef.current = reasoningFragments(text, running, maxTextChars);
-            emit(runningQueueRef.current, failedRef.current, '');
-            void drainQueue();
-          }, [text, running, maxTextChars, configKey, hostState.loaded, emit, drainQueue]);
+            const queue = queueRef.current;
+            queue.fragments = reasoningFragments(text, running, maxTextChars);
+            emit(queue);
+            void drainQueue(queue);
+          }, [text, running, maxTextChars, configKey, emit, drainQueue]);
 
           const handleRetry = useCallback(() => {
-            failedRef.current = false;
-            emit(false, false, '');
-            void drainQueue();
+            const queue = queueRef.current;
+            if (!queue || queue.pending) return;
+            queue.errorMessage = '';
+            emit(queue);
+            void drainQueue(queue);
           }, [drainQueue, emit]);
 
           const labels = useMemo(
@@ -632,7 +684,7 @@ window.__ModuleLoader__.load({
             [t],
           );
 
-          if (!isEnabled) {
+          if (!active) {
             return renderFactorySlot('conversation.chat.reasoning.content', {
               text,
               running,
@@ -640,14 +692,12 @@ window.__ModuleLoader__.load({
             });
           }
 
-          const effectiveOriginal = showOriginal || viewState.failed || needsLlmConfig;
-
           return h(
             'div',
             {
               'data-cot-translation-custom': 'true',
               'data-translation-state': viewState.failed ? 'failed' : viewState.pending ? 'pending' : 'ready',
-              'data-translation-view': effectiveOriginal ? 'original' : 'translated',
+              'data-translation-view': showOriginal ? 'original' : 'translated',
             },
             h(
               'div',
@@ -657,15 +707,12 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'cotc-btn cotc-btn-toggle',
-                  disabled: viewState.failed || needsLlmConfig,
                   onClick: () => setShowOriginal((v) => !v),
                 },
-                effectiveOriginal ? t.translation : t.original,
+                showOriginal ? t.translation : t.original,
               ),
               viewState.pending &&
                 h('span', { className: 'cotc-spinner', role: 'status', 'aria-label': t.translating }),
-              needsLlmConfig &&
-                h('span', { className: 'cotc-status-hint', role: 'status' }, t.notConfigured),
               viewState.failed &&
                 h(
                   React.Fragment,
@@ -683,7 +730,7 @@ window.__ModuleLoader__.load({
                 ),
             ),
             renderFactorySlot('conversation.chat.reasoning.content', {
-              text: effectiveOriginal ? text : viewState.text,
+              text: showOriginal ? text : viewState.text,
               running,
               labels,
             }),
@@ -716,7 +763,13 @@ window.__ModuleLoader__.load({
           const isZh = String(locale || '').toLowerCase().startsWith('zh');
           const t = useMemo(() => getStrings(locale), [locale]);
 
-          const [enabled, setEnabled] = useState(hostState.config.enabled !== false);
+          const enabled = hostState.config.enabled === true;
+          const sourceReady = translationSourceReady(hostState.config);
+          const takeoverWarning = hostState.takeoverNeedsRestart
+            ? t.restartForTakeover
+            : hostState.officialBundleStatusUnknown
+              ? t.officialStatusUnknown
+              : hostState.officialBundleEnabled && (enabled ? t.officialConflict : t.officialStillOn);
           const [provider, setProvider] = useState(hostState.config.provider || 'custom-llm');
           const [llmProvider, setLlmProvider] = useState(hostState.config.llmProvider || '');
           const [llmModel, setLlmModel] = useState(hostState.config.llmModel || '');
@@ -736,7 +789,6 @@ window.__ModuleLoader__.load({
 
           useEffect(() => {
             if (!hostState.loaded) return;
-            setEnabled(hostState.config.enabled !== false);
             setProvider(hostState.config.provider || 'custom-llm');
             setLlmProvider(hostState.config.llmProvider || '');
             setLlmModel(hostState.config.llmModel || '');
@@ -744,7 +796,6 @@ window.__ModuleLoader__.load({
             setCustomPrompt(hostState.config.customPrompt || '');
           }, [
             hostState.loaded,
-            hostState.config.enabled,
             hostState.config.provider,
             hostState.config.llmProvider,
             hostState.config.llmModel,
@@ -773,9 +824,19 @@ window.__ModuleLoader__.load({
             setRefreshing(false);
           };
 
-          const handleToggleEnabled = async () => {
-            if (toggling) return;
-            const nextEnabled = !enabled;
+          const updateConfigState = (res) => {
+            stateStore.set({
+              ...stateStore.get(),
+              loaded: true,
+              config: res.config,
+              officialBundleEnabled: Boolean(res.officialBundleEnabled),
+              officialBundleStatusUnknown: Boolean(res.officialBundleStatusUnknown),
+              takeoverNeedsRestart: Boolean(res.takeoverNeedsRestart),
+            });
+          };
+
+          const handleSetEnabled = async (nextEnabled) => {
+            if (toggling || saving || refreshing || !hostState.loaded || (nextEnabled && !sourceReady)) return;
             setToggling(true);
             setFeedback(null);
             try {
@@ -783,21 +844,15 @@ window.__ModuleLoader__.load({
                 method: 'POST',
                 body: { enabled: nextEnabled },
               });
-              setEnabled(res.config.enabled !== false);
-              stateStore.set({
-                ...stateStore.get(),
-                loaded: true,
-                config: res.config,
-                officialBundleEnabled: Boolean(res.officialBundleEnabled),
-              });
-              setFeedback({
-                ok: true,
-                text: nextEnabled
-                  ? (res.officialBundleDisabled ? t.enabledAutoDisabledOfficial : t.enabledNow)
-                  : t.disabledNow,
-              });
+              updateConfigState(res);
+              // The switch card already explains any conflict or unknown status.
+              if (!nextEnabled) setFeedback({ ok: true, text: t.disabledNow });
+              else if (shouldMountReasoning(stateStore.get())) {
+                setFeedback({ ok: true, text: res.officialBundleDisabled ? t.enabledAutoDisabledOfficial : t.enabledNow });
+              }
             } catch (err) {
-              setFeedback({ ok: false, text: err?.message || t.failed });
+              const msg = err?.errorCode === 'LLM_NOT_CONFIGURED' ? t.saveSourceFirst : (err?.message || t.failed);
+              setFeedback({ ok: false, text: msg });
             } finally {
               setToggling(false);
             }
@@ -805,13 +860,13 @@ window.__ModuleLoader__.load({
 
           const handleSave = async (e) => {
             e.preventDefault();
+            if (saving || toggling || refreshing || !hostState.loaded) return;
             setSaving(true);
             setFeedback(null);
             try {
               const res = await apiRequest('/config', {
                 method: 'POST',
                 body: {
-                  enabled,
                   provider,
                   llmProvider,
                   llmModel,
@@ -819,16 +874,8 @@ window.__ModuleLoader__.load({
                   customPrompt,
                 },
               });
-              stateStore.set({
-                ...stateStore.get(),
-                loaded: true,
-                config: res.config,
-                officialBundleEnabled: Boolean(res.officialBundleEnabled),
-              });
-              setFeedback({
-                ok: true,
-                text: res.officialBundleDisabled ? t.savedAutoDisabledOfficial : t.saved,
-              });
+              updateConfigState(res);
+              setFeedback({ ok: true, text: t.saved });
             } catch (err) {
               setFeedback({ ok: false, text: err?.message || t.failed });
             } finally {
@@ -866,11 +913,16 @@ window.__ModuleLoader__.load({
             }
           };
 
-          if (!hostState.loaded && refreshing) {
+          if (!hostState.loaded) {
             return h(
               'div',
               { className: 'cotc-page' },
-              h('div', { className: 'cotc-form' }, h('p', { className: 'cotc-hint' }, t.loading)),
+              h(
+                'div',
+                { className: 'cotc-form' },
+                h('p', { className: 'cotc-hint', role: 'status' }, refreshing ? t.loading : t.loadFailed),
+                !refreshing && h('button', { type: 'button', className: 'cotc-action-secondary', onClick: handleRefresh }, t.retry),
+              ),
             );
           }
 
@@ -892,8 +944,18 @@ window.__ModuleLoader__.load({
                 { className: 'cotc-switch-info' },
                 h('span', { className: 'cotc-label' }, t.enableTitle),
                 h('p', { className: 'cotc-hint' }, t.enableDesc),
-                !enabled && hostState.officialBundleEnabled &&
-                  h('p', { className: 'cotc-hint' }, t.officialStillOn),
+                hostState.loaded && !sourceReady && h('p', { className: 'cotc-hint' }, t.saveSourceFirst),
+                takeoverWarning && h('p', { className: 'cotc-hint', role: 'status' }, takeoverWarning),
+                enabled && takeoverWarning && !hostState.takeoverNeedsRestart && sourceReady && h(
+                  'div',
+                  null,
+                  h('button', {
+                    type: 'button',
+                    className: 'cotc-action-secondary',
+                    disabled: toggling || saving || refreshing,
+                    onClick: () => handleSetEnabled(true),
+                  }, t.retryTakeover),
+                ),
               ),
               h(
                 'button',
@@ -903,8 +965,8 @@ window.__ModuleLoader__.load({
                   'aria-checked': enabled,
                   'aria-label': t.enableTitle,
                   className: 'cotc-switch',
-                  disabled: toggling,
-                  onClick: handleToggleEnabled,
+                  disabled: toggling || saving || refreshing || !hostState.loaded || (!enabled && !sourceReady),
+                  onClick: () => handleSetEnabled(!enabled),
                 },
                 h('span', { className: 'cotc-switch-thumb' }),
               ),
@@ -948,7 +1010,7 @@ window.__ModuleLoader__.load({
                       {
                         type: 'button',
                         className: 'cotc-action-secondary',
-                        disabled: refreshing,
+                        disabled: refreshing || saving || toggling,
                         onClick: handleRefresh,
                       },
                       refreshing ? '...' : t.refreshModels,
@@ -1048,7 +1110,7 @@ window.__ModuleLoader__.load({
               { className: 'cotc-actions' },
               h(
                 'button',
-                { type: 'submit', className: 'cotc-action-primary', disabled: saving },
+                { type: 'submit', className: 'cotc-action-primary', disabled: saving || toggling || refreshing },
                 saving ? t.saving : t.save,
               ),
               h(
@@ -1087,9 +1149,9 @@ window.__ModuleLoader__.load({
           }
         }
 
-        syncReasoningSlot(stateStore.get().config.enabled !== false);
+        syncReasoningSlot(shouldMountReasoning(stateStore.get()));
         const unsubReasoning = stateStore.subscribe((next) => {
-          syncReasoningSlot(next.config?.enabled !== false);
+          syncReasoningSlot(shouldMountReasoning(next));
         });
         ctx.effect(() => () => {
           unsubReasoning();

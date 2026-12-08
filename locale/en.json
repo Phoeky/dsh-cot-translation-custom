@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Reasoning translation (Custom LLM)",
-    "description": "Translate expanded reasoning using any LLM configured in DeepSeek Harness, with Bing and Google fallbacks. Configure and toggle it in Settings -> Reasoning translation (automatically disables the official thinking translation plugin when enabled)."
+    "description": "Translate expanded reasoning using any LLM configured in DeepSeek Harness, with Bing and Google fallbacks. Configure and toggle it in Settings -> Reasoning translation (on by default once a translation source is saved and any official plugin conflict is resolved)."
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "思考过程翻译（自定义 LLM）",
-    "description": "使用 DeepSeek Harness 中已配置的任意 LLM 模型翻译展开的“思考”过程，保留 Bing/Google 备选来源；请在「设置 → 思考过程翻译」中配置与开关（开启时自动关闭官方思考过程翻译插件）。"
+    "description": "使用 DeepSeek Harness 中已配置的任意 LLM 模型翻译展开的“思考”过程，保留 Bing/Google 备选来源；请在「设置 → 思考过程翻译」中配置与开关（默认开启，保存翻译来源后即可使用。如有官方翻译冲突，可在设置中重试接管）。"
   }
 }
