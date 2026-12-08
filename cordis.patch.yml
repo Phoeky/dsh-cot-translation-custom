@@ -1,0 +1,10 @@
+- insert:
+    - id: cot-translation-custom
+      name: 'dsh-cot-translation-custom'
+      config:
+        enabled: true
+        provider: custom-llm
+        llmProvider: ''
+        llmModel: ''
+        targetLanguage: auto
+        customPrompt: ''
