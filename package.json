@@ -1,6 +1,6 @@
 {
   "name": "dsh-cot-translation-custom",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Translate expanded reasoning in DeepSeek Harness using any configured LLM provider and model, with Bing and Google fallbacks.",
   "type": "module",
   "license": "MIT",
@@ -39,6 +39,7 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "publishConfig": {

@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const ROUTE_PREFIX = '/plugins/dsh-cot-translation-custom';
     const SECTION_ID = 'cot-translation-custom';
     const STYLE_ID = 'dsh-cot-translation-custom-styles';
+    const TRANSLATE_CONCURRENCY = 3;
 
     const CSS_TEXT = `
       .cotc-toolbar {
@@ -268,6 +269,7 @@ window.__ModuleLoader__.load({
         enabledNow: '已开启思考过程翻译',
         enabledAutoDisabledOfficial: '已开启思考过程翻译，并已关闭官方插件「思考过程机器翻译」',
         disabledNow: '已关闭自定义思考过程翻译',
+        disabledRestoredOfficial: '已关闭自定义思考过程翻译，并已恢复官方插件「思考过程机器翻译」',
         officialStillOn: '官方插件「思考过程机器翻译」正在运行。',
         officialConflict: '官方插件「思考过程机器翻译」仍处于开启状态，自定义翻译尚未接管。',
         officialStatusUnknown: '无法确认官方插件的状态，自定义翻译尚未接管。',
@@ -321,6 +323,7 @@ window.__ModuleLoader__.load({
         enabledNow: 'Reasoning translation enabled',
         enabledAutoDisabledOfficial: 'Reasoning translation enabled and official "Machine translation for thinking" plugin disabled',
         disabledNow: 'Custom reasoning translation disabled',
+        disabledRestoredOfficial: 'Custom reasoning translation disabled and the official plugin re-enabled',
         officialStillOn: 'The official "Machine translation for thinking" plugin is active.',
         officialConflict: 'The official "Machine translation for thinking" plugin is still enabled. Custom translation has not taken over.',
         officialStatusUnknown: 'The official plugin status could not be verified. Custom translation has not taken over.',
@@ -612,13 +615,18 @@ window.__ModuleLoader__.load({
 
           const drainQueue = useCallback(async (queue) => {
             if (!active || queueRef.current !== queue || queue.pending || queue.errorMessage) return;
-            const nextFrag = () => queue.fragments.find((frag) => frag.translate && !queue.cache.has(frag.text));
-            let next = nextFrag();
-            if (!next) return;
+            const claimed = new Set();
+            const nextFrag = () => queue.fragments.find(
+              (frag) => frag.translate && !queue.cache.has(frag.text) && !claimed.has(frag.text),
+            );
+            if (!nextFrag()) return;
             queue.pending = true;
             emit(queue);
-            try {
-              while (next) {
+            // A few workers in parallel; fragments are still assembled in document order.
+            const worker = async () => {
+              let next = nextFrag();
+              while (next && !queue.errorMessage && queueRef.current === queue) {
+                claimed.add(next.text);
                 const res = await apiRequest('/translate', {
                   method: 'POST',
                   body: { text: next.text, targetLanguage },
@@ -630,11 +638,18 @@ window.__ModuleLoader__.load({
                 emit(queue);
                 next = nextFrag();
               }
-            } catch (err) {
-              queue.errorMessage = err?.message || t.failed;
+            };
+            try {
+              const results = await Promise.allSettled(Array.from({ length: TRANSLATE_CONCURRENCY }, worker));
+              const failure = results.find((r) => r.status === 'rejected');
+              if (failure && queueRef.current === queue && !queue.controller.signal.aborted) {
+                queue.errorMessage = failure.reason?.message || t.failed;
+              }
             } finally {
               queue.pending = false;
               emit(queue);
+              // Fragments may have completed while workers were busy.
+              if (!queue.errorMessage && queueRef.current === queue && nextFrag()) void drainQueue(queue);
             }
           }, [active, emit, t.failed, targetLanguage]);
 
@@ -846,7 +861,7 @@ window.__ModuleLoader__.load({
               });
               updateConfigState(res);
               // The switch card already explains any conflict or unknown status.
-              if (!nextEnabled) setFeedback({ ok: true, text: t.disabledNow });
+              if (!nextEnabled) setFeedback({ ok: true, text: res.officialBundleRestored ? t.disabledRestoredOfficial : t.disabledNow });
               else if (shouldMountReasoning(stateStore.get())) {
                 setFeedback({ ok: true, text: res.officialBundleDisabled ? t.enabledAutoDisabledOfficial : t.enabledNow });
               }
@@ -867,6 +882,8 @@ window.__ModuleLoader__.load({
               const res = await apiRequest('/config', {
                 method: 'POST',
                 body: {
+                  // Re-assert enabled so saving a ready source also completes takeover.
+                  ...(hostState.config.enabled && translationSourceReady({ provider, llmProvider, llmModel }) ? { enabled: true } : {}),
                   provider,
                   llmProvider,
                   llmModel,
@@ -1115,7 +1132,7 @@ window.__ModuleLoader__.load({
               ),
               h(
                 'button',
-                { type: 'button', className: 'cotc-action-secondary', disabled: testing, onClick: handleTest },
+                { type: 'button', className: 'cotc-action-secondary', disabled: testing || saving || toggling, onClick: handleTest },
                 testing ? t.testing : t.test,
               ),
             ),
